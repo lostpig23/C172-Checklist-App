@@ -16,6 +16,13 @@ VOICE_OPTIONS = {
     "Aria (US Female)": "en-US-AriaNeural",
 }
 
+ENGINE_START_SCENARIOS = {
+    "Normal Start (Cold / Failed)": "Oil temperature BELOW the green range, OR after a failed start.",
+    "Normal Start (Warm / 1st Attempt)": "Oil temperature WITHIN the green range, AND first start attempt.",
+    "Hot Start": "Engine shut down > 30 minutes in warm/hot OAT, OR fuel vapour in lines suspected.",
+    "Flooded Start": "Excess fuel in cylinders (e.g. over-primed or flooded after failed start).",
+}
+
 CHECKLIST_PARTS = {
     "PART A - GROUND-BASED CHECKLISTS": [
         {
@@ -1024,6 +1031,8 @@ def build_section_speech(section):
     for subsection in section["subsections"]:
         if subsection.get("subtitle"):
             parts.append(f"{subsection['subtitle']}.")
+        if subsection.get("requirement"):
+            parts.append(f"Requirement: {clean_for_speech(subsection['requirement'])}.")
         for _, item, action in subsection["items"]:
             parts.append(f"{clean_for_speech(item)}, {clean_for_speech(action)}.")
 
@@ -1942,17 +1951,23 @@ def render_voice_runner(section, voice, speed, enable_beep, strict_mode, night_m
     for subsection in section["subsections"]:
         sub = subsection.get("subtitle")
         if sub:
+            req = subsection.get("requirement")
+            header_speech = (
+                f"{clean_for_speech(sub)}! Requirement: {clean_for_speech(req)}"
+                if req
+                else f"{clean_for_speech(sub)}!"
+            )
             flat_items.append(
                 {
                     "num": "",
-                    "item": sub,
+                    "item": f"{sub} — {req}" if req else sub,
                     "action": "ACKNOWLEDGE",
                     "cleanAction": "ACKNOWLEDGE",
                     "subtitle": "SECTION HEADER",
                     "isHeader": True,
                 }
             )
-            prompts.append((f"{clean_for_speech(sub)}!", True))
+            prompts.append((header_speech, True))
 
         for num, item, action in subsection["items"]:
             clean_item = clean_for_speech(item)
@@ -2284,9 +2299,31 @@ if selected_section != "Show All":
     sections_to_show = [s for s in sections_to_show if s["title"] == selected_section]
 
 for section in sections_to_show:
+    if section["title"] == "A5.0 ENGINE START":
+        scenario_names = list(ENGINE_START_SCENARIOS.keys())
+        chosen_scenario = st.radio(
+            "Select Engine Start Scenario",
+            scenario_names,
+            horizontal=True,
+            key="engine_start_scenario",
+        )
+        chosen_idx = scenario_names.index(chosen_scenario)
+        req_text = ENGINE_START_SCENARIOS[chosen_scenario]
+
+        selected_sub = {
+            **section["subsections"][chosen_idx],
+            "requirement": req_text,
+        }
+        active_subsections = [(chosen_idx, selected_sub)]
+        active_section = {**section, "subsections": [selected_sub]}
+    else:
+        req_text = None
+        active_subsections = list(enumerate(section["subsections"]))
+        active_section = section
+
     section_keys = [
         f"chk_{section['title']}_{sub_idx}_{i_idx}"
-        for sub_idx, subsection in enumerate(section["subsections"])
+        for sub_idx, subsection in active_subsections
         for i_idx in range(len(subsection["items"]))
     ]
     done_count = sum(1 for k in section_keys if st.session_state.get(k, False))
@@ -2338,12 +2375,33 @@ for section in sections_to_show:
             use_container_width=True,
         )
 
+    if req_text:
+        req_bg = "#2B1D00" if night_mode else "#FEF3C7"
+        req_border = "#F59E0B"
+        req_fg = "#FDE68A" if night_mode else "#78350F"
+        st.markdown(
+            f"""
+            <div style="
+                background-color: {req_bg};
+                border-left: 6px solid {req_border};
+                color: {req_fg};
+                padding: 10px 14px;
+                border-radius: 6px;
+                margin: 6px 0 12px 0;
+                font-size: 15px;
+            ">
+                <b>⚠️ REQUIREMENT:</b> {req_text}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     if is_playing:
-        render_section_player(section, selected_voice, speech_speed)
+        render_section_player(active_section, selected_voice, speech_speed)
 
     if is_voice_running:
         render_voice_runner(
-            section,
+            active_section,
             selected_voice,
             speech_speed,
             enable_beep,
@@ -2361,7 +2419,7 @@ for section in sections_to_show:
 
     if section.get("recall_box"):
         with st.container(border=True, key=f"recall_sec_{section['title']}"):
-            for sub_idx, subsection in enumerate(section["subsections"]):
+            for sub_idx, subsection in active_subsections:
                 t, c = render_subsection(
                     section["title"],
                     sub_idx,
@@ -2375,7 +2433,7 @@ for section in sections_to_show:
                 total_items += t
                 completed_items += c
     else:
-        for sub_idx, subsection in enumerate(section["subsections"]):
+        for sub_idx, subsection in active_subsections:
             if subsection.get("recall"):
                 with st.container(border=True, key=f"recall_sub_{section['title']}_{sub_idx}"):
                     t, c = render_subsection(
