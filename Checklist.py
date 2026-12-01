@@ -1528,7 +1528,7 @@ function checkSpeechMatch(transcript, itemObj, isFinal) {
   const norm = normalizeText(transcript);
   if (!norm) return null;
 
-  if (/\b(repeat|say again)\b/.test(norm)) return "REPEAT";
+  if (/\b(repeat|repeated|repeating|say again|again)\b/.test(norm)) return "REPEAT";
   if (/\bskip\b/.test(norm)) return "SKIP";
 
   if (!CFG.strictMode || itemObj.isHeader) {
@@ -1751,12 +1751,12 @@ function startListening(targetIdx, playCue = true) {
             heardText.textContent = 'Heard: "' + text.trim() + '"';
             completeItem(targetIdx, false);
             return;
-          } else if (decision === "REPEAT" && isFinal) {
+          } else if (decision === "REPEAT") {
             heardText.textContent = 'Heard: "' + text.trim() + '"';
             stopRecognition();
             runItem(targetIdx);
             return;
-          } else if (decision === "SKIP" && isFinal) {
+          } else if (decision === "SKIP") {
             heardText.textContent = 'Heard: "' + text.trim() + '"';
             completeItem(targetIdx, true);
             return;
