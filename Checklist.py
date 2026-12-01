@@ -984,11 +984,16 @@ def generate_tts_base64(text, voice):
 
 
 @st.cache_data(show_spinner=False)
-def generate_tts_batch_base64(texts_tuple, voice):
-    async def _fetch_one(sem, text):
+def generate_tts_batch_base64(prompts_tuple, voice):
+    async def _fetch_one(sem, text, is_header):
         async with sem:
             try:
-                communicate = edge_tts.Communicate(text, voice)
+                if is_header:
+                    communicate = edge_tts.Communicate(
+                        text, voice, rate="-12%", volume="+15%"
+                    )
+                else:
+                    communicate = edge_tts.Communicate(text, voice)
                 audio_bytes = b""
                 async for chunk in communicate.stream():
                     if chunk["type"] == "audio":
@@ -999,7 +1004,9 @@ def generate_tts_batch_base64(texts_tuple, voice):
 
     async def _run_all():
         sem = asyncio.Semaphore(6)
-        return await asyncio.gather(*(_fetch_one(sem, t) for t in texts_tuple))
+        return await asyncio.gather(
+            *(_fetch_one(sem, t, is_hdr) for t, is_hdr in prompts_tuple)
+        )
 
     return asyncio.run(_run_all())
 
@@ -1331,6 +1338,7 @@ VOICE_RUNNER_TEMPLATE = """
     font-size: 13px;
     padding: 4px 6px;
     border-radius: 5px;
+    cursor: pointer;
   }
   .row.active { background: __ACTIVE_ROW__; font-weight: 700; }
   .row.done .r-act { color: __GREEN__; font-weight: 700; }
@@ -1415,12 +1423,12 @@ modeBadge.textContent = CFG.strictMode
   : "🎙️ CONFIRM MODE — Say 'Checked'";
 
 hintText.textContent = CFG.strictMode
-  ? "Luna reads the left-hand item. Speak the right-hand response to advance. Voice commands: 'repeat', 'skip'."
-  : "Luna reads the full line. Say 'checked' (or 'set', 'roger', 'next') to advance. Voice commands: 'repeat', 'skip'.";
+  ? "Luna reads the left-hand item (and emphasized headers). Acknowledge headers or speak the right-hand response. Voice commands: 'repeat', 'skip'."
+  : "Luna reads each emphasized header and full line. Say 'checked' (or 'roger', 'ready', 'set', 'next') to advance. Voice commands: 'repeat', 'skip'.";
 
 const CONFIRM_WORDS = new Set([
   "checked", "check", "set", "roger", "next", "done",
-  "copy", "confirm", "confirmed", "ok", "okay", "yes", "checked."
+  "copy", "confirm", "confirmed", "ok", "okay", "yes", "ready", "go"
 ]);
 
 const FILLER_WORDS = new Set([
@@ -1523,7 +1531,7 @@ function checkSpeechMatch(transcript, itemObj, isFinal) {
   if (/\b(repeat|say again)\b/.test(norm)) return "REPEAT";
   if (/\bskip\b/.test(norm)) return "SKIP";
 
-  if (!CFG.strictMode) {
+  if (!CFG.strictMode || itemObj.isHeader) {
     const tokens = norm.split(" ");
     if (tokens.some(t => CONFIRM_WORDS.has(t))) return "MATCH";
     return null;
@@ -1644,14 +1652,20 @@ function renderUI() {
   } else {
     const cur = CFG.items[idx];
     subLabel.textContent = cur.subtitle ? cur.subtitle : CFG.sectionTitle;
-    itemText.textContent = cur.num + " " + cur.item;
 
-    if (CFG.strictMode && !revealed && !doneMap[idx]) {
-      actionText.textContent = "•••••";
-      actionText.className = "action-text action-hidden";
-    } else {
-      actionText.textContent = cur.action;
+    if (cur.isHeader) {
+      itemText.innerHTML = "<u>" + cur.item + "</u>";
+      actionText.textContent = "ACKNOWLEDGE";
       actionText.className = "action-text" + ((doneMap[idx] || phase === "matched") ? " action-matched" : "");
+    } else {
+      itemText.textContent = cur.num + " " + cur.item;
+      if (CFG.strictMode && !revealed && !doneMap[idx]) {
+        actionText.textContent = "•••••";
+        actionText.className = "action-text action-hidden";
+      } else {
+        actionText.textContent = cur.action;
+        actionText.className = "action-text" + ((doneMap[idx] || phase === "matched") ? " action-matched" : "");
+      }
     }
   }
 
@@ -1662,10 +1676,14 @@ function renderUI() {
     const row = document.createElement("div");
     row.className = "row" + (i === idx && phase !== "done" ? " active" : "") + (doneMap[i] ? " done" : "");
     const left = document.createElement("span");
-    left.textContent = (doneMap[i] ? "✓ " : "") + it.num + " " + it.item;
+    if (it.isHeader) {
+      left.innerHTML = (doneMap[i] ? "✓ " : "") + "<u><b>" + it.item + "</b></u>";
+    } else {
+      left.textContent = (doneMap[i] ? "✓ " : "") + it.num + " " + it.item;
+    }
     const right = document.createElement("span");
     right.className = "r-act";
-    right.textContent = (CFG.strictMode && !doneMap[i]) ? "•••••" : it.action;
+    right.textContent = (CFG.strictMode && !doneMap[i] && !it.isHeader) ? "•••••" : it.action;
     row.appendChild(left);
     row.appendChild(right);
     row.onclick = () => {
@@ -1700,7 +1718,13 @@ function startListening(targetIdx, playCue = true) {
   }
 
   phase = "listening";
-  setStatus("listening", CFG.strictMode ? "Listening for response..." : "Listening for 'Checked'...");
+  const isHdr = CFG.items[targetIdx].isHeader;
+  setStatus(
+    "listening",
+    isHdr
+      ? "Listening for acknowledgement ('Roger', 'Ready', 'Checked')..."
+      : (CFG.strictMode ? "Listening for response..." : "Listening for 'Checked'...")
+  );
   if (playCue) {
     playBeep("listen");
   }
@@ -1811,7 +1835,7 @@ function completeItem(targetIdx, skipped) {
   if (!skipped && !isLast) {
     playBeep("tick");
   }
-  setStatus("matched", skipped ? "Skipped" : "Checked!");
+  setStatus("matched", skipped ? "Skipped" : (CFG.items[targetIdx].isHeader ? "Acknowledged!" : "Checked!"));
   renderUI();
 
   advanceTimer = setTimeout(() => {
@@ -1917,6 +1941,19 @@ def render_voice_runner(section, voice, speed, enable_beep, strict_mode, night_m
     prompts = []
     for subsection in section["subsections"]:
         sub = subsection.get("subtitle")
+        if sub:
+            flat_items.append(
+                {
+                    "num": "",
+                    "item": sub,
+                    "action": "ACKNOWLEDGE",
+                    "cleanAction": "ACKNOWLEDGE",
+                    "subtitle": "SECTION HEADER",
+                    "isHeader": True,
+                }
+            )
+            prompts.append((f"{clean_for_speech(sub)}!", True))
+
         for num, item, action in subsection["items"]:
             clean_item = clean_for_speech(item)
             clean_action = clean_for_speech(action)
@@ -1928,11 +1965,12 @@ def render_voice_runner(section, voice, speed, enable_beep, strict_mode, night_m
                     "action": action,
                     "cleanAction": clean_action,
                     "subtitle": sub,
+                    "isHeader": False,
                 }
             )
-            prompts.append(prompt)
+            prompts.append((prompt, False))
 
-    prompts.append(closing_text)
+    prompts.append((closing_text, False))
 
     with st.spinner("Preparing Luna's voice prompts..."):
         clips = generate_tts_batch_base64(tuple(prompts), voice)
