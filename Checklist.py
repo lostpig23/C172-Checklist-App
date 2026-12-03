@@ -2101,7 +2101,7 @@ if "active_section_audio" not in st.session_state:
 if "active_voice_runner" not in st.session_state:
     st.session_state.active_voice_runner = None
 
-st.title("C172R&S G1000 Normal Checklist")
+st.title("C172R&S G1000 Normal Checklist V3.0")
 
 with st.sidebar:
     st.header("Navigation")
