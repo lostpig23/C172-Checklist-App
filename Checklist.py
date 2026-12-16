@@ -1090,6 +1090,14 @@ def jump_to_section(target_title):
     st.session_state.audio_event = None
 
 
+def continue_to_next_voice_section(next_title):
+    if st.session_state.get("selected_section") != "Show All":
+        st.session_state.selected_section = next_title
+    st.session_state.active_voice_runner = next_title
+    st.session_state.active_section_audio = None
+    st.session_state.audio_event = None
+
+
 def on_item_click(key, item, action, section_title, footer, section_keys):
     new_state = not st.session_state.get(key, False)
     st.session_state[key] = new_state
@@ -1401,7 +1409,7 @@ const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
 let idx = 0;
 let running = false;
 let paused = false;
-let phase = "idle"; // idle | speaking | listening | matched | done
+let phase = "idle"; // idle | speaking | listening | matched | done | ask_next
 let revealed = false;
 let fatalMicError = false;
 let currentAudio = null;
@@ -1432,12 +1440,25 @@ modeBadge.textContent = CFG.strictMode
   : "🎙️ CONFIRM MODE — Say 'Checked'";
 
 hintText.textContent = CFG.strictMode
-  ? "Luna reads the left-hand item (and emphasized headers). Acknowledge headers or speak the right-hand response. Voice commands: 'repeat', 'skip'."
-  : "Luna reads each emphasized header and full line. Say 'checked' (or 'roger', 'ready', 'set', 'next') to advance. Voice commands: 'repeat', 'skip'.";
+  ? "Luna reads the left-hand item (and emphasized headers). Acknowledge headers or speak the right-hand response. Voice commands: 'say again', 'repeat', 'skip'."
+  : "Luna reads each emphasized header and full line. Say 'checked' (or 'roger', 'ready', 'set', 'next') to advance. Voice commands: 'say again', 'repeat', 'skip'.";
 
 const CONFIRM_WORDS = new Set([
-  "checked", "check", "set", "roger", "next", "done",
+  "checked", "check", "cheque", "chequed",
+  "jack", "jacked", "jake", "jeck", "jet",
+  "chat", "chatted", "chuck", "chucked",
+  "tech", "deck", "sec", "shack",
+  "set", "roger", "next", "done",
   "copy", "confirm", "confirmed", "ok", "okay", "yes", "ready", "go"
+]);
+
+const YES_WORDS = new Set([
+  "yes", "yeah", "yep", "yup", "sure", "ok", "okay",
+  "continue", "next", "go", "affirm", "affirmative"
+]);
+
+const NO_WORDS = new Set([
+  "no", "nope", "nah", "stop", "cancel", "end", "negative"
 ]);
 
 const FILLER_WORDS = new Set([
@@ -1537,7 +1558,9 @@ function checkSpeechMatch(transcript, itemObj, isFinal) {
   const norm = normalizeText(transcript);
   if (!norm) return null;
 
-  if (/\b(repeat|repeated|repeating|say again|again)\b/.test(norm)) return "REPEAT";
+  if (/\b(repeat|repeated|repeating|repaid|rebeat|receipt|say\s*(it\s*)?again|stay\s*again|see\s*again|play\s*again|again)\b/.test(norm)) {
+    return "REPEAT";
+  }
   if (/\bskip\b/.test(norm)) return "SKIP";
 
   if (!CFG.strictMode || itemObj.isHeader) {
@@ -1653,10 +1676,10 @@ function renderUI() {
   const doneCount = doneMap.filter(Boolean).length;
   progressText.textContent = doneCount + " / " + CFG.items.length + " done";
 
-  if (phase === "done") {
+  if (phase === "done" || phase === "ask_next") {
     subLabel.textContent = "CHECKLIST COMPLETE";
-    itemText.textContent = CFG.closingText;
-    actionText.textContent = "✓";
+    itemText.textContent = phase === "ask_next" ? CFG.askNextText : CFG.closingText;
+    actionText.textContent = phase === "ask_next" ? "YES / NO" : "✓";
     actionText.className = "action-text action-matched";
   } else {
     const cur = CFG.items[idx];
@@ -1678,12 +1701,12 @@ function renderUI() {
     }
   }
 
-  startBtn.textContent = running && !paused ? "⏸ Pause" : (phase === "done" ? "↺ Run Again" : "▶ Start Voice Session");
+  startBtn.textContent = running && !paused ? "⏸ Pause" : ((phase === "done" || phase === "ask_next") ? "↺ Run Again" : "▶ Start Voice Session");
 
   itemList.innerHTML = "";
   CFG.items.forEach((it, i) => {
     const row = document.createElement("div");
-    row.className = "row" + (i === idx && phase !== "done" ? " active" : "") + (doneMap[i] ? " done" : "");
+    row.className = "row" + (i === idx && phase !== "done" && phase !== "ask_next" ? " active" : "") + (doneMap[i] ? " done" : "");
     const left = document.createElement("span");
     if (it.isHeader) {
       left.innerHTML = (doneMap[i] ? "✓ " : "") + "<u><b>" + it.item + "</b></u>";
@@ -1707,7 +1730,7 @@ function renderUI() {
       }
     };
     itemList.appendChild(row);
-    if (i === idx && phase !== "done") {
+    if (i === idx && phase !== "done" && phase !== "ask_next") {
       row.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
   });
@@ -1763,7 +1786,11 @@ function startListening(targetIdx, playCue = true) {
           } else if (decision === "REPEAT") {
             heardText.textContent = 'Heard: "' + text.trim() + '"';
             stopRecognition();
-            runItem(targetIdx);
+            phase = "speaking";
+            setStatus("speaking", "Repeating...");
+            advanceTimer = setTimeout(() => {
+              if (running && !paused) runItem(targetIdx);
+            }, 150);
             return;
           } else if (decision === "SKIP") {
             heardText.textContent = 'Heard: "' + text.trim() + '"';
@@ -1795,6 +1822,79 @@ function startListening(targetIdx, playCue = true) {
   } catch (e) {
     setStatus("", "Could not start mic — use ✓ Confirm");
   }
+}
+
+function startListeningForNext(playCue = true) {
+  if (phase !== "ask_next") return;
+  stopRecognition();
+
+  if (!SpeechRec || fatalMicError) {
+    setStatus("", "Click ▶ Continue below to move to the next section");
+    return;
+  }
+
+  setStatus("listening", "Continue to " + CFG.nextSectionTitle + "? Say 'Yes' or 'No'...");
+  if (playCue) {
+    playBeep("listen");
+  }
+
+  try {
+    recognition = new SpeechRec();
+    recognition.lang = "en-SG";
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 3;
+
+    recognition.onresult = (event) => {
+      if (phase !== "ask_next") return;
+      let latestTranscript = "";
+
+      for (let r = event.resultIndex; r < event.results.length; r++) {
+        const res = event.results[r];
+        for (let a = 0; a < res.length; a++) {
+          const text = res[a].transcript || "";
+          if (a === 0) latestTranscript = text;
+          const tokens = normalizeText(text).split(" ");
+          if (tokens.some(t => YES_WORDS.has(t))) {
+            heardText.textContent = 'Heard: "' + text.trim() + '"';
+            stopRecognition();
+            playBeep("tick");
+            setStatus("matched", "Opening " + CFG.nextSectionTitle + "...");
+            try {
+              const nextBtn = window.parent.document.querySelector('div[class*="st-key-vr_next_"] button');
+              if (nextBtn) nextBtn.click();
+            } catch (e) {}
+            return;
+          } else if (tokens.some(t => NO_WORDS.has(t))) {
+            heardText.textContent = 'Heard: "' + text.trim() + '"';
+            stopRecognition();
+            phase = "done";
+            setStatus("matched", "Session ended.");
+            renderUI();
+            return;
+          }
+        }
+      }
+      if (latestTranscript.trim()) {
+        heardText.textContent = 'Heard: "' + latestTranscript.trim() + '"';
+      }
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        fatalMicError = true;
+        stopRecognition();
+      }
+    };
+
+    recognition.onend = () => {
+      if (phase === "ask_next" && !fatalMicError) {
+        restartRecTimer = setTimeout(() => startListeningForNext(false), 250);
+      }
+    };
+
+    recognition.start();
+  } catch (e) {}
 }
 
 function runItem(targetIdx) {
@@ -1864,17 +1964,51 @@ function finishSession() {
   setStatus("matched", "Checklist complete!");
   renderUI();
 
+  const promptNext = () => {
+    if (!CFG.nextSectionTitle) return;
+    phase = "ask_next";
+    heardText.textContent = "";
+    setStatus("speaking", CFG.askNextText);
+    renderUI();
+
+    if (CFG.askNextAudio) {
+      currentAudio = new Audio("data:audio/mp3;base64," + CFG.askNextAudio);
+      currentAudio.playbackRate = CFG.speed;
+      currentAudio.onended = () => {
+        if (phase === "ask_next") {
+          advanceTimer = setTimeout(() => startListeningForNext(true), 200);
+        }
+      };
+      currentAudio.play().catch(() => startListeningForNext(true));
+    } else {
+      startListeningForNext(true);
+    }
+  };
+
   if (CFG.closingAudio) {
     currentAudio = new Audio("data:audio/mp3;base64," + CFG.closingAudio);
     currentAudio.playbackRate = CFG.speed;
-    currentAudio.play().catch(() => {});
+    currentAudio.onended = () => {
+      if (CFG.nextSectionTitle) {
+        advanceTimer = setTimeout(promptNext, 350);
+      }
+    };
+    currentAudio.play().catch(() => {
+      if (CFG.nextSectionTitle) {
+        advanceTimer = setTimeout(promptNext, 350);
+      }
+    });
+  } else if (CFG.nextSectionTitle) {
+    advanceTimer = setTimeout(promptNext, 350);
   }
 }
 
 startBtn.onclick = () => {
   ensureAudioCtx();
   fatalMicError = false;
-  if (phase === "done") {
+  if (phase === "done" || phase === "ask_next") {
+    stopRecognition();
+    stopAudio();
     doneMap = new Array(CFG.items.length).fill(false);
     idx = 0;
     running = true;
@@ -1897,7 +2031,7 @@ startBtn.onclick = () => {
 
 repeatBtn.onclick = () => {
   ensureAudioCtx();
-  if (phase === "done") return;
+  if (phase === "done" || phase === "ask_next") return;
   running = true;
   paused = false;
   runItem(idx);
@@ -1905,7 +2039,7 @@ repeatBtn.onclick = () => {
 
 confirmBtn.onclick = () => {
   ensureAudioCtx();
-  if (phase === "done") return;
+  if (phase === "done" || phase === "ask_next") return;
   if (!running) {
     running = true;
     paused = false;
@@ -1915,7 +2049,7 @@ confirmBtn.onclick = () => {
 
 skipBtn.onclick = () => {
   ensureAudioCtx();
-  if (phase === "done") return;
+  if (phase === "done" || phase === "ask_next") return;
   if (!running) {
     running = true;
     paused = false;
@@ -1942,7 +2076,15 @@ renderUI();
 """
 
 
-def render_voice_runner(section, voice, speed, enable_beep, strict_mode, night_mode):
+def render_voice_runner(
+    section,
+    voice,
+    speed,
+    enable_beep,
+    strict_mode,
+    night_mode,
+    next_section_title=None,
+):
     clean_title = re.sub(r"^[AB]\d+\.\d+\s*", "", section["title"]).strip()
     closing_text = section.get("footer") or f"{clean_title} checklist complete"
 
@@ -1987,12 +2129,24 @@ def render_voice_runner(section, voice, speed, enable_beep, strict_mode, night_m
 
     prompts.append((closing_text, False))
 
+    ask_next_text = ""
+    if next_section_title:
+        clean_next = re.sub(r"^[AB]\d+\.\d+\s*", "", next_section_title).strip()
+        ask_next_text = f"Continue to {clean_next}?"
+        prompts.append((ask_next_text, False))
+
     with st.spinner("Preparing Luna's voice prompts..."):
         clips = generate_tts_batch_base64(tuple(prompts), voice)
 
     for i, item_obj in enumerate(flat_items):
         item_obj["audioB64"] = clips[i] if i < len(clips) else ""
-    closing_audio = clips[-1] if clips else ""
+
+    if next_section_title:
+        closing_audio = clips[-2] if len(clips) >= 2 else ""
+        ask_next_audio = clips[-1] if clips else ""
+    else:
+        closing_audio = clips[-1] if clips else ""
+        ask_next_audio = ""
 
     config = {
         "sectionTitle": section["title"],
@@ -2001,6 +2155,9 @@ def render_voice_runner(section, voice, speed, enable_beep, strict_mode, night_m
         "enableBeep": enable_beep,
         "closingText": closing_text,
         "closingAudio": closing_audio,
+        "nextSectionTitle": next_section_title or "",
+        "askNextText": ask_next_text,
+        "askNextAudio": ask_next_audio,
         "items": flat_items,
     }
 
@@ -2101,7 +2258,7 @@ if "active_section_audio" not in st.session_state:
 if "active_voice_runner" not in st.session_state:
     st.session_state.active_voice_runner = None
 
-st.title("C172R&S G1000 Normal Checklist V3.0")
+st.title("C172R&S G1000 Normal Checklist")
 
 with st.sidebar:
     st.header("Navigation")
@@ -2400,6 +2557,10 @@ for section in sections_to_show:
         render_section_player(active_section, selected_voice, speech_speed)
 
     if is_voice_running:
+        part_titles = [s["title"] for s in CHECKLIST_PARTS[selected_part]]
+        curr_idx = part_titles.index(section["title"])
+        next_title = part_titles[curr_idx + 1] if curr_idx < len(part_titles) - 1 else None
+
         render_voice_runner(
             active_section,
             selected_voice,
@@ -2407,7 +2568,16 @@ for section in sections_to_show:
             enable_beep,
             strict_voice_recall,
             night_mode,
+            next_section_title=next_title,
         )
+        if next_title:
+            st.button(
+                f"▶ Continue to {next_title}",
+                key=f"vr_next_{section['title']}",
+                on_click=continue_to_next_voice_section,
+                args=(next_title,),
+                use_container_width=True,
+            )
 
     if section.get("caution"):
         st.warning(f"**CAUTION:** {section['caution']}")
